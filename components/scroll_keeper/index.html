@@ -1,0 +1,257 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        margin: 0;
+        padding: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <script>
+      (function () {
+        function sendBackMsg(type, data) {
+          window.parent.postMessage(
+            Object.assign({ isStreamlitMessage: true, type: type }, data || {}),
+            "*"
+          );
+        }
+
+        var Streamlit = {
+          setComponentReady: function () {
+            sendBackMsg("streamlit:componentReady", { apiVersion: 1 });
+          },
+          setFrameHeight: function (height) {
+            sendBackMsg("streamlit:setFrameHeight", { height: height || 0 });
+          },
+          onRender: function (callback) {
+            window.addEventListener("message", function (event) {
+              if (event.data && event.data.type === "streamlit:render") {
+                callback(event.data);
+              }
+            });
+          },
+        };
+
+        function safeParent() {
+          try {
+            return window.parent;
+          } catch (err) {
+            return null;
+          }
+        }
+
+        function nowMs() {
+          return Date.now ? Date.now() : new Date().getTime();
+        }
+
+        function getStore(parent) {
+          if (!parent) return null;
+          if (!parent.__terminalReadmeScrollKeeper) {
+            parent.__terminalReadmeScrollKeeper = {
+              attached: false,
+              y: 0,
+              lastUserScrollAt: 0,
+              inited: false,
+            };
+          }
+          return parent.__terminalReadmeScrollKeeper;
+        }
+
+        function throttle(fn, waitMs) {
+          var last = 0;
+          var timer = null;
+          return function () {
+            var t = nowMs();
+            var remaining = waitMs - (t - last);
+            if (remaining <= 0) {
+              last = t;
+              fn();
+              return;
+            }
+            if (timer) return;
+            timer = setTimeout(function () {
+              timer = null;
+              last = nowMs();
+              fn();
+            }, remaining);
+          };
+        }
+
+        function findScrollRoot(parent) {
+          if (!parent) return null;
+          var doc = null;
+          try {
+            doc = parent.document;
+          } catch (err) {
+            doc = null;
+          }
+          if (!doc) return null;
+
+          // Streamlit often scrolls an internal container div, not the window.
+          var candidates = [
+            doc.querySelector('[data-testid="stAppViewContainer"]'),
+            doc.querySelector('[data-testid="stMain"]'),
+            doc.querySelector("section.main"),
+            doc.querySelector("div.main"),
+            doc.scrollingElement,
+            doc.documentElement,
+            doc.body,
+          ];
+          for (var i = 0; i < candidates.length; i++) {
+            var el = candidates[i];
+            if (!el) continue;
+            try {
+              if (el.scrollHeight > el.clientHeight + 8) return el;
+            } catch (err2) {}
+          }
+          return doc.scrollingElement || doc.documentElement || doc.body;
+        }
+
+        function currentScrollY(parent) {
+          var root = findScrollRoot(parent);
+          if (!root) return 0;
+          try {
+            return root.scrollTop || 0;
+          } catch (err) {
+            return 0;
+          }
+        }
+
+        function scrollToY(parent, y) {
+          var root = findScrollRoot(parent);
+          if (!root) return;
+          var yy = typeof y === "number" && isFinite(y) ? y : 0;
+          if (yy < 0) yy = 0;
+          try {
+            root.scrollTop = yy;
+          } catch (err) {}
+          // Best effort for cases where the window is the scroll root.
+          try {
+            if (parent && parent.scrollTo) parent.scrollTo(0, yy);
+          } catch (err2) {}
+        }
+
+        function updateFromScroll(parent, store) {
+          if (!parent || !store) return;
+          store.y = currentScrollY(parent);
+          store.lastUserScrollAt = nowMs();
+          store.inited = true;
+        }
+
+        function attachScrollListener() {
+          var parent = safeParent();
+          var store = getStore(parent);
+          if (!parent || !store) return;
+          if (store.attached) return;
+          store.attached = true;
+          var root = findScrollRoot(parent);
+          var handler = throttle(function () {
+            updateFromScroll(parent, store);
+          }, 60);
+          try {
+            if (root && root.addEventListener) {
+              root.addEventListener("scroll", handler, { passive: true });
+            } else if (parent.addEventListener) {
+              parent.addEventListener("scroll", handler, { passive: true });
+            }
+          } catch (err) {
+            try {
+              if (root && root.addEventListener) root.addEventListener("scroll", handler);
+              else if (parent.addEventListener) parent.addEventListener("scroll", handler);
+            } catch (err2) {}
+          }
+          updateFromScroll(parent, store);
+        }
+
+        function scrollToTargetId(parent, id, offset) {
+          if (!parent || !id) return;
+          var doc = null;
+          try {
+            doc = parent.document;
+          } catch (err) {
+            doc = null;
+          }
+          if (!doc) return;
+          var el = null;
+          try {
+            el = doc.getElementById(id);
+          } catch (err2) {
+            el = null;
+          }
+          if (!el) return;
+          var top = 0;
+          var root = findScrollRoot(parent);
+          try {
+            var rect = el.getBoundingClientRect();
+            if (root && root.getBoundingClientRect) {
+              var rrect = root.getBoundingClientRect();
+              top = rect.top - rrect.top + currentScrollY(parent);
+            } else {
+              top = rect.top + currentScrollY(parent);
+            }
+          } catch (err3) {
+            return;
+          }
+          var off = typeof offset === "number" && isFinite(offset) ? offset : 0;
+          scrollToY(parent, top - off);
+        }
+
+        Streamlit.onRender(function (event) {
+          attachScrollListener();
+
+          var parent = safeParent();
+          var store = getStore(parent);
+          if (!parent || !store) {
+            Streamlit.setFrameHeight(0);
+            return;
+          }
+
+          var args = event.args || {};
+          var keep = args.keep === false ? false : !!args.keep;
+          var target = args.target ? String(args.target) : "";
+          var offset = typeof args.offset === "number" ? args.offset : 0;
+
+          var curY = currentScrollY(parent);
+          if (!store.inited) {
+            store.y = curY;
+            store.inited = true;
+          }
+
+          if (target) {
+            // After reruns Streamlit can jump the document; keep the LS editor visible.
+            requestAnimationFrame(function () {
+              scrollToTargetId(parent, target, offset);
+              updateFromScroll(parent, store);
+            });
+            Streamlit.setFrameHeight(0);
+            return;
+          }
+
+          if (!keep) {
+            Streamlit.setFrameHeight(0);
+            return;
+          }
+
+          // Restore only when it looks like Streamlit moved us (usually to top).
+          var diff = Math.abs(curY - store.y);
+          var recentlyScrolled = nowMs() - (store.lastUserScrollAt || 0) < 250;
+          if (!recentlyScrolled && diff > 8) {
+            if (curY < 4 || diff > 140) {
+              requestAnimationFrame(function () {
+                scrollToY(parent, store.y);
+              });
+            }
+          }
+
+          Streamlit.setFrameHeight(0);
+        });
+
+        Streamlit.setComponentReady();
+        Streamlit.setFrameHeight(0);
+      })();
+    </script>
+  </body>
+</html>

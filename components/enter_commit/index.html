@@ -1,0 +1,96 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        margin: 0;
+        padding: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <script>
+      (function () {
+        function sendBackMsg(type, data) {
+          window.parent.postMessage(
+            Object.assign({ isStreamlitMessage: true, type: type }, data || {}),
+            "*"
+          );
+        }
+
+        var Streamlit = {
+          setComponentReady: function () {
+            sendBackMsg("streamlit:componentReady", { apiVersion: 1 });
+          },
+          setFrameHeight: function (height) {
+            sendBackMsg("streamlit:setFrameHeight", { height: height || 0 });
+          },
+          onRender: function (callback) {
+            window.addEventListener("message", function (event) {
+              if (event.data && event.data.type === "streamlit:render") {
+                callback(event.data);
+              }
+            });
+          },
+        };
+
+        function safeParent() {
+          try {
+            return window.parent;
+          } catch (err) {
+            return null;
+          }
+        }
+
+        function isActiveGridEditor(el) {
+          if (!el) return false;
+          try {
+            if (el.matches && el.matches("input.gdg-input, textarea.gdg-input")) {
+              return true;
+            }
+            if (el.classList && el.classList.contains("gdg-input")) return true;
+          } catch (err) {
+            return false;
+          }
+          return false;
+        }
+
+        function ensureListener() {
+          var parent = safeParent();
+          if (!parent || !parent.document) return;
+          if (parent.__terminalReadmeEnterCommitAttached) return;
+          parent.__terminalReadmeEnterCommitAttached = true;
+
+          parent.document.addEventListener(
+            "keydown",
+            function (e) {
+              // Use Enter to "commit" the active cell (Streamlit's grid reliably commits on blur).
+              if (e.key !== "Enter") return;
+              if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
+              var active = parent.document.activeElement;
+              if (!isActiveGridEditor(active)) return;
+              // Prevent Streamlit/grid from interpreting Enter as navigation and losing the draft value.
+              e.preventDefault();
+              e.stopPropagation();
+              if (active && active.blur) {
+                try {
+                  active.blur();
+                } catch (err) {}
+              }
+            },
+            true
+          );
+        }
+
+        Streamlit.onRender(function () {
+          ensureListener();
+          Streamlit.setFrameHeight(0);
+        });
+
+        Streamlit.setComponentReady();
+        Streamlit.setFrameHeight(0);
+      })();
+    </script>
+  </body>
+</html>

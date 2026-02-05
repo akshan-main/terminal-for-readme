@@ -1,0 +1,374 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 12px;
+        color: #c7cbd1;
+      }
+      .wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 6px 2px 2px 2px;
+      }
+      .label {
+        font-size: 12px;
+        color: #9aa0a6;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      #wheel {
+        border-radius: 999px;
+        box-shadow: inset 0 0 0 1px #1f232a;
+        cursor: crosshair;
+        touch-action: none;
+      }
+      .side {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        align-items: flex-start;
+      }
+      .preview {
+        width: 28px;
+        height: 28px;
+        border-radius: 6px;
+        border: 1px solid #2a2f36;
+        background: #00ff66;
+      }
+      .hex {
+        width: 96px;
+        padding: 4px 6px;
+        border-radius: 6px;
+        border: 1px solid #2a2f36;
+        background: #0b0d10;
+        color: #d5d9df;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+      }
+      .range {
+        width: 110px;
+      }
+      .dim {
+        opacity: 0.5;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap" id="root">
+      <div class="label" id="label"></div>
+      <div class="row">
+        <canvas id="wheel" width="180" height="180"></canvas>
+        <div class="side">
+          <div class="preview" id="preview"></div>
+          <input class="hex" id="hex" type="text" value="#00FF66" />
+          <div class="label">Value</div>
+          <input class="range" id="value" type="range" min="0" max="100" value="100" />
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        function sendBackMsg(type, data) {
+          window.parent.postMessage(
+            Object.assign({ isStreamlitMessage: true, type: type }, data || {}),
+            "*"
+          );
+        }
+
+        var Streamlit = {
+          setComponentReady: function () {
+            sendBackMsg("streamlit:componentReady", { apiVersion: 1 });
+          },
+          setFrameHeight: function (height) {
+            sendBackMsg("streamlit:setFrameHeight", {
+              height: height || document.body.scrollHeight,
+            });
+          },
+          setComponentValue: function (value) {
+            sendBackMsg("streamlit:setComponentValue", { value: value });
+          },
+          onRender: function (callback) {
+            window.addEventListener("message", function (event) {
+              if (event.data && event.data.type === "streamlit:render") {
+                callback(event.data);
+              }
+            });
+          },
+        };
+
+        var root = document.getElementById("root");
+        var labelEl = document.getElementById("label");
+        var canvas = document.getElementById("wheel");
+        var ctx = canvas.getContext("2d");
+        var preview = document.getElementById("preview");
+        var hexInput = document.getElementById("hex");
+        var valueInput = document.getElementById("value");
+
+        var size = canvas.width;
+        var radius = size / 2;
+        var hue = 0;
+        var sat = 0;
+        var val = 1;
+        var dragging = false;
+        var currentHex = null;
+
+        function clamp(num, min, max) {
+          return Math.min(max, Math.max(min, num));
+        }
+
+        function hsvToRgb(h, s, v) {
+          var i = Math.floor(h * 6);
+          var f = h * 6 - i;
+          var p = v * (1 - s);
+          var q = v * (1 - f * s);
+          var t = v * (1 - (1 - f) * s);
+          var r, g, b;
+          switch (i % 6) {
+            case 0:
+              r = v;
+              g = t;
+              b = p;
+              break;
+            case 1:
+              r = q;
+              g = v;
+              b = p;
+              break;
+            case 2:
+              r = p;
+              g = v;
+              b = t;
+              break;
+            case 3:
+              r = p;
+              g = q;
+              b = v;
+              break;
+            case 4:
+              r = t;
+              g = p;
+              b = v;
+              break;
+            default:
+              r = v;
+              g = p;
+              b = q;
+              break;
+          }
+          return [
+            Math.round(r * 255),
+            Math.round(g * 255),
+            Math.round(b * 255),
+          ];
+        }
+
+        function rgbToHsv(r, g, b) {
+          r /= 255;
+          g /= 255;
+          b /= 255;
+          var max = Math.max(r, g, b);
+          var min = Math.min(r, g, b);
+          var d = max - min;
+          var h = 0;
+          if (d !== 0) {
+            if (max === r) {
+              h = (g - b) / d;
+            } else if (max === g) {
+              h = (b - r) / d + 2;
+            } else {
+              h = (r - g) / d + 4;
+            }
+            h /= 6;
+            if (h < 0) {
+              h += 1;
+            }
+          }
+          var s = max === 0 ? 0 : d / max;
+          return { h: h, s: s, v: max };
+        }
+
+        function rgbToHex(r, g, b) {
+          var toHex = function (n) {
+            var s = n.toString(16).toUpperCase();
+            return s.length === 1 ? "0" + s : s;
+          };
+          return "#" + toHex(r) + toHex(g) + toHex(b);
+        }
+
+        function hexToRgb(hex) {
+          if (!hex) return null;
+          var s = hex.trim();
+          if (s[0] !== "#") s = "#" + s;
+          if (!/^#[0-9A-Fa-f]{6}$/.test(s)) return null;
+          var r = parseInt(s.slice(1, 3), 16);
+          var g = parseInt(s.slice(3, 5), 16);
+          var b = parseInt(s.slice(5, 7), 16);
+          return { r: r, g: g, b: b };
+        }
+
+        function drawWheel() {
+          var img = ctx.createImageData(size, size);
+          var data = img.data;
+          for (var y = 0; y < size; y++) {
+            for (var x = 0; x < size; x++) {
+              var dx = x - radius;
+              var dy = y - radius;
+              var dist = Math.sqrt(dx * dx + dy * dy);
+              var idx = (y * size + x) * 4;
+              if (dist <= radius) {
+                var h = (Math.atan2(dy, dx) + Math.PI) / (2 * Math.PI);
+                var s = dist / radius;
+                var rgb = hsvToRgb(h, s, val);
+                data[idx] = rgb[0];
+                data[idx + 1] = rgb[1];
+                data[idx + 2] = rgb[2];
+                data[idx + 3] = 255;
+              } else {
+                data[idx + 3] = 0;
+              }
+            }
+          }
+          ctx.putImageData(img, 0, 0);
+          drawMarker();
+        }
+
+        function drawMarker() {
+          var angle = hue * Math.PI * 2 - Math.PI;
+          var r = sat * radius;
+          var x = radius + Math.cos(angle) * r;
+          var y = radius + Math.sin(angle) * r;
+          ctx.beginPath();
+          ctx.strokeStyle = "#0b0d10";
+          ctx.lineWidth = 3;
+          ctx.arc(x, y, 6, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.5;
+          ctx.arc(x, y, 6, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        function setColorFromHSV(commit) {
+          var rgb = hsvToRgb(hue, sat, val);
+          var hex = rgbToHex(rgb[0], rgb[1], rgb[2]);
+          currentHex = hex;
+          preview.style.background = hex;
+          hexInput.value = hex;
+          if (commit) {
+            Streamlit.setComponentValue(hex);
+          }
+        }
+
+        function setFromHex(hex) {
+          var rgb = hexToRgb(hex);
+          if (!rgb) return;
+          var hsv = rgbToHsv(rgb.r, rgb.g, rgb.b);
+          hue = hsv.h;
+          sat = hsv.s;
+          val = hsv.v;
+          valueInput.value = Math.round(val * 100);
+          drawWheel();
+          setColorFromHSV(false);
+        }
+
+        function pickAt(event, commit) {
+          var rect = canvas.getBoundingClientRect();
+          var x = event.clientX - rect.left;
+          var y = event.clientY - rect.top;
+          var dx = x - radius;
+          var dy = y - radius;
+          var dist = Math.sqrt(dx * dx + dy * dy);
+          if (dist > radius) return;
+          hue = (Math.atan2(dy, dx) + Math.PI) / (2 * Math.PI);
+          sat = clamp(dist / radius, 0, 1);
+          drawWheel();
+          setColorFromHSV(commit);
+        }
+
+        canvas.addEventListener("pointerdown", function (event) {
+          if (root.classList.contains("dim")) return;
+          dragging = true;
+          canvas.setPointerCapture(event.pointerId);
+          pickAt(event, true);
+        });
+
+        canvas.addEventListener("pointermove", function (event) {
+          if (!dragging) return;
+          pickAt(event, false);
+        });
+
+        canvas.addEventListener("pointerup", function (event) {
+          if (!dragging) return;
+          dragging = false;
+          pickAt(event, true);
+          canvas.releasePointerCapture(event.pointerId);
+        });
+
+        valueInput.addEventListener("input", function () {
+          val = clamp(parseInt(valueInput.value, 10) / 100, 0, 1);
+          drawWheel();
+          setColorFromHSV(true);
+        });
+
+        valueInput.addEventListener("change", function () {
+          val = clamp(parseInt(valueInput.value, 10) / 100, 0, 1);
+          drawWheel();
+          setColorFromHSV(true);
+        });
+
+        hexInput.addEventListener("change", function () {
+          var rgb = hexToRgb(hexInput.value);
+          if (!rgb) return;
+          var hsv = rgbToHsv(rgb.r, rgb.g, rgb.b);
+          hue = hsv.h;
+          sat = hsv.s;
+          val = hsv.v;
+          valueInput.value = Math.round(val * 100);
+          drawWheel();
+          setColorFromHSV(true);
+        });
+
+        Streamlit.onRender(function (event) {
+          var args = event.args || {};
+          if (args.label) {
+            labelEl.textContent = args.label;
+          }
+          if (args.value) {
+            var incoming = String(args.value).toUpperCase();
+            if (currentHex !== incoming) {
+              setFromHex(incoming);
+            }
+          }
+          if (event.disabled) {
+            root.classList.add("dim");
+            hexInput.disabled = true;
+            valueInput.disabled = true;
+          } else {
+            root.classList.remove("dim");
+            hexInput.disabled = false;
+            valueInput.disabled = false;
+          }
+          Streamlit.setFrameHeight();
+        });
+
+        drawWheel();
+        setColorFromHSV(false);
+        Streamlit.setComponentReady();
+        Streamlit.setFrameHeight();
+      })();
+    </script>
+  </body>
+</html>

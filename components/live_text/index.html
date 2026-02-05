@@ -1,0 +1,345 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      body {
+        margin: 0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          "Liberation Mono", "Courier New", monospace;
+        font-size: 12px;
+        color: #c7cbd1;
+      }
+      .wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 6px 2px 2px 2px;
+      }
+      .label {
+        font-size: 12px;
+        color: #9aa0a6;
+      }
+      input,
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        border-radius: 8px;
+        border: 1px solid #2a2f36;
+        background: #0b0d10;
+        color: #e5e7eb;
+        padding: 7px 9px;
+        outline: none;
+        font: inherit;
+      }
+      textarea {
+        resize: vertical;
+      }
+      input:focus,
+      textarea:focus {
+        border-color: #38bdf8;
+        box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+      }
+      .dim {
+        opacity: 0.55;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap" id="root">
+      <div class="label" id="label"></div>
+      <input id="input" type="text" />
+      <textarea id="textarea" rows="3" style="display: none"></textarea>
+    </div>
+    <script>
+      (function () {
+        function sendBackMsg(type, data) {
+          window.parent.postMessage(
+            Object.assign({ isStreamlitMessage: true, type: type }, data || {}),
+            "*"
+          );
+        }
+
+        var Streamlit = {
+          setComponentReady: function () {
+            sendBackMsg("streamlit:componentReady", { apiVersion: 1 });
+          },
+          setFrameHeight: function () {
+            sendBackMsg("streamlit:setFrameHeight", {
+              height: document.body.scrollHeight,
+            });
+          },
+          setComponentValue: function (value) {
+            sendBackMsg("streamlit:setComponentValue", { value: value });
+          },
+          onRender: function (callback) {
+            window.addEventListener("message", function (event) {
+              if (event.data && event.data.type === "streamlit:render") {
+                callback(event.data);
+              }
+            });
+          },
+        };
+
+        var root = document.getElementById("root");
+        var labelEl = document.getElementById("label");
+        var inputEl = document.getElementById("input");
+        var textareaEl = document.getElementById("textarea");
+
+        var state = {
+          multiline: false,
+          debounceMs: 180,
+          // Used as a fallback when we can't detect a pointer/click interaction.
+          // Keep it long enough that it won't fire mid drag (sliders).
+          blurDebounceMs: 900,
+        };
+
+        var currentValue = "";
+        // lastSent tracks the last value we sent to Streamlit.
+        // pendingAck stays true until the server echoes that value back in args.value.
+        var lastSent = null;
+        var pendingAck = false;
+        var timer = null;
+        var dirty = false;
+
+        function safeParent() {
+          try {
+            return window.parent;
+          } catch (err) {
+            return null;
+          }
+        }
+
+        var clickCommitDoc = null;
+        var clickCommitHandler = null;
+        var pointerUpCommitHandler = null;
+        var pointerUpCommitTimer = null;
+        var clickCommitTimer = null;
+
+        function stopClickCommit() {
+          if (clickCommitDoc && clickCommitHandler) {
+            try {
+              clickCommitDoc.removeEventListener("click", clickCommitHandler, false);
+            } catch (err) {}
+          }
+          if (clickCommitDoc && pointerUpCommitHandler) {
+            try {
+              clickCommitDoc.removeEventListener("pointerup", pointerUpCommitHandler, false);
+            } catch (err3) {}
+            try {
+              clickCommitDoc.removeEventListener("mouseup", pointerUpCommitHandler, false);
+            } catch (err4) {}
+            try {
+              clickCommitDoc.removeEventListener("touchend", pointerUpCommitHandler, false);
+            } catch (err5) {}
+          }
+          if (clickCommitTimer) {
+            try {
+              clearTimeout(clickCommitTimer);
+            } catch (err2) {}
+          }
+          if (pointerUpCommitTimer) {
+            try {
+              clearTimeout(pointerUpCommitTimer);
+            } catch (err6) {}
+          }
+          clickCommitDoc = null;
+          clickCommitHandler = null;
+          pointerUpCommitHandler = null;
+          pointerUpCommitTimer = null;
+          clickCommitTimer = null;
+        }
+
+        function commitAfterParentInteractionOrTimeout(timeoutMs) {
+          stopClickCommit();
+          // Cancel any pending debounce commit so it can't fire *before* the
+          // user's click (that race forces "click twice" in Streamlit).
+          if (timer) {
+            try {
+              clearTimeout(timer);
+            } catch (err0) {}
+            timer = null;
+          }
+          var parent = safeParent();
+          if (!parent || !parent.document) {
+            scheduleCommit(0);
+            return;
+          }
+          clickCommitDoc = parent.document;
+          clickCommitHandler = function () {
+            stopClickCommit();
+            // Run after the click's own handlers; avoids "click twice" races.
+            scheduleCommit(0);
+          };
+          pointerUpCommitHandler = function () {
+            if (pointerUpCommitTimer) return;
+            // pointerup/mouseup/touchend fire for drags (sliders) even when click doesn't.
+            // Give click a brief chance to fire first, then commit.
+            pointerUpCommitTimer = setTimeout(function () {
+              stopClickCommit();
+              scheduleCommit(0);
+            }, 60);
+          };
+          try {
+            // Bubble phase runs after most framework handlers on the clicked target.
+            clickCommitDoc.addEventListener("click", clickCommitHandler, false);
+            clickCommitDoc.addEventListener("pointerup", pointerUpCommitHandler, false);
+            clickCommitDoc.addEventListener("mouseup", pointerUpCommitHandler, false);
+            clickCommitDoc.addEventListener("touchend", pointerUpCommitHandler, false);
+          } catch (err) {
+            stopClickCommit();
+            scheduleCommit(0);
+            return;
+          }
+          clickCommitTimer = setTimeout(function () {
+            stopClickCommit();
+            scheduleCommit(0);
+          }, Math.max(0, timeoutMs || 0));
+        }
+
+        window.addEventListener("unload", function () {
+          stopClickCommit();
+        });
+
+        function safeStr(v) {
+          if (v === null || v === undefined) return "";
+          return String(v);
+        }
+
+        function activeEl() {
+          return state.multiline ? textareaEl : inputEl;
+        }
+
+        function setMultiline(on, height) {
+          state.multiline = !!on;
+          if (state.multiline) {
+            inputEl.style.display = "none";
+            textareaEl.style.display = "block";
+            if (typeof height === "number" && height > 40) {
+              textareaEl.style.height = String(height) + "px";
+            }
+          } else {
+            textareaEl.style.display = "none";
+            inputEl.style.display = "block";
+          }
+        }
+
+        function scheduleCommit(delayMs) {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          var d = typeof delayMs === "number" ? delayMs : state.debounceMs;
+          if (!isFinite(d) || d < 0) d = 0;
+          timer = setTimeout(commit, d);
+        }
+
+        function commit() {
+          timer = null;
+          var v = currentValue;
+          if (v === lastSent) {
+            dirty = false;
+            return;
+          }
+          lastSent = v;
+          dirty = false;
+          pendingAck = true;
+          Streamlit.setComponentValue(v);
+        }
+
+        function wire(el) {
+          el.addEventListener("input", function () {
+            currentValue = el.value;
+            dirty = true;
+            scheduleCommit(state.debounceMs);
+          });
+          el.addEventListener("blur", function () {
+            currentValue = el.value;
+            // Only flush on blur when there are unsent changes.
+            if (currentValue === lastSent) {
+              dirty = false;
+              return;
+            }
+            dirty = true;
+            // If blur was caused by clicking another Streamlit widget, commit after
+            // that click so it isn't swallowed by this component's rerun.
+            commitAfterParentInteractionOrTimeout(state.blurDebounceMs);
+          });
+        }
+
+        wire(inputEl);
+        wire(textareaEl);
+
+        Streamlit.onRender(function (event) {
+          var args = event.args || {};
+          if (args.label) labelEl.textContent = safeStr(args.label);
+
+          if (typeof args.debounce_ms === "number") state.debounceMs = args.debounce_ms;
+          if (typeof args.blur_debounce_ms === "number") state.blurDebounceMs = args.blur_debounce_ms;
+          setMultiline(!!args.multiline, args.height);
+
+          var placeholder = safeStr(args.placeholder || "");
+          inputEl.placeholder = placeholder;
+          textareaEl.placeholder = placeholder;
+
+          var incoming = safeStr(args.value || "");
+          var el = activeEl();
+          var focused = false;
+          try {
+            focused = document.activeElement === el;
+          } catch (err) {
+            focused = false;
+          }
+
+          if (pendingAck && lastSent !== null && incoming === lastSent) {
+            pendingAck = false;
+          }
+
+          // Don't overwrite local state while we have unsent edits OR a sent value
+          // that hasn't been echoed back yet. Otherwise a rerun can push stale
+          // server props and wipe what the user just typed ("do it twice" bug).
+          if (dirty || pendingAck) {
+            if (incoming === currentValue) {
+              dirty = false;
+              if (lastSent === null) lastSent = incoming;
+              if (lastSent === incoming) pendingAck = false;
+            }
+          } else {
+            // Only overwrite while not focused to avoid cursor jumps while typing.
+            if (!focused && incoming !== currentValue) {
+              currentValue = incoming;
+              inputEl.value = incoming;
+              textareaEl.value = incoming;
+              lastSent = incoming;
+            } else if (incoming !== currentValue && lastSent === null && currentValue === "") {
+              // Initial render: accept server value even if focused.
+              currentValue = incoming;
+              inputEl.value = incoming;
+              textareaEl.value = incoming;
+              lastSent = incoming;
+            }
+          }
+
+          if (event.disabled) {
+            root.classList.add("dim");
+            inputEl.disabled = true;
+            textareaEl.disabled = true;
+          } else {
+            root.classList.remove("dim");
+            inputEl.disabled = false;
+            textareaEl.disabled = false;
+          }
+
+          Streamlit.setFrameHeight();
+        });
+
+        Streamlit.setComponentReady();
+        Streamlit.setFrameHeight();
+      })();
+    </script>
+  </body>
+</html>
