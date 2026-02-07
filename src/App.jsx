@@ -1262,7 +1262,7 @@ export default function App() {
   return (
     <div className="app">
       <div className="header">
-        <h1>Terminal README Builder</h1>
+        <h1>Terminal look</h1>
         <div className="meta">Design a clean terminal block, then export PNG/JPEG.</div>
       </div>
 
